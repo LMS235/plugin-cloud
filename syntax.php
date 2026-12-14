@@ -1,299 +1,455 @@
 <?php
+
+use dokuwiki\Extension\SyntaxPlugin;
+use dokuwiki\File\PageResolver;
+use dokuwiki\Parsing\Handler;
+use dokuwiki\Search\Collection\PageFulltextCollection;
+use dokuwiki\Search\Index\MemoryIndex;
+use dokuwiki\Search\Tokenizer;
+use dokuwiki\Utf8\PhpString;
+use dokuwiki\Utf8\Sort;
+
 /**
- * Cloud Plugin: shows a cloud of the most frequently used words
+ * Cloud Plugin: shows a cloud of the most frequently used words, tags or search words
  *
  * @license    GPL 2 (http://www.gnu.org/licenses/gpl.html)
  * @author     Esther Brunner <wikidesign@gmail.com>
  */
+class syntax_plugin_cloud extends SyntaxPlugin
+{
+    /** @var int number of entries when no (valid) number is given */
+    protected const DEFAULT_NUM = 50;
 
-use dokuwiki\File\PageResolver;
+    /** @var array<string, true>|null lower case stopwords as keys, loaded on first use */
+    protected $stopwords;
 
-class syntax_plugin_cloud extends DokuWiki_Syntax_Plugin {
-    protected $knownFlags = array('showCount');
-    protected $stopwords = null;
-
-    /**
-     * Constructor. Loads stopwords.
-     */
-    public function __construct() {
-        $this->stopwords = $this->_getStopwords();
+    /** @inheritdoc */
+    public function getType()
+    {
+        return 'substition';
     }
 
-    function getType() { return 'substition'; }
-    function getPType() { return 'block'; }
-    function getSort() { return 98; }
+    /** @inheritdoc */
+    public function getPType()
+    {
+        return 'block';
+    }
 
-    function connectTo($mode) {
+    /** @inheritdoc */
+    public function getSort()
+    {
+        return 98;
+    }
+
+    /** @inheritdoc */
+    public function connectTo($mode)
+    {
         $this->Lexer->addSpecialPattern('~~\w*?CLOUD.*?~~', $mode, 'plugin_cloud');
     }
 
-    function handle($match, $state, $pos, Doku_Handler $handler) {
+    /**
+     * Parse ~~[TAG|SEARCH]CLOUD[flags]:number>ns1|ns2~~
+     *
+     * @inheritdoc
+     */
+    public function handle($match, $state, $pos, Handler $handler)
+    {
         $match = substr($match, 2, -2); // strip markup
 
-        if (substr($match, 0, 3) == 'TAG') {
+        if (str_starts_with($match, 'TAG')) {
             $type = 'tag';
-        } elseif (substr($match, 0, 6) == 'SEARCH') {
+        } elseif (str_starts_with($match, 'SEARCH')) {
             $type = 'search';
         } else {
-            $type = 'word';
+            $type = 'word'; // also any other prefix, as before
         }
 
-        // Ensure we always have 2 entries in the exploded array
-        list($num, $ns) = array_pad(explode('>', $match, 2), 2, '');
-        list($junk, $num) = array_pad(explode(':', $num, 2), 2, '');
+        [$params, $ns] = array_pad(explode('>', $match, 2), 2, '');
+        [$options, $num] = array_pad(explode(':', $params, 2), 2, '');
 
-        $flags = [
-            'showCount' => false,
-        ];
-        if (preg_match('/\[.*]/', $junk, $matches) === 1) {
-            $matches = trim($matches[0], '[]');
-            $found = explode(',', $matches);
-            $flags = array();
-            foreach ($found as $flag) {
-                if (in_array($flag, $this->knownFlags)) {
-                    // Actually we just set flags as present
-                    // Later we might add values to flags like key=value pairs
-                    $flags [$flag] = true;
+        $num = is_numeric($num) && (int)$num >= 1 ? (int)$num : self::DEFAULT_NUM;
+
+        $flags = ['showCount' => false];
+        if (preg_match('/\[(.*)]/', $options, $matches)) {
+            foreach (explode(',', $matches[1]) as $flag) {
+                [$key, $value] = array_pad(array_map(trim(...), explode('=', $flag, 2)), 2, null);
+                switch (strtolower($key)) {
+                    case 'showcount':
+                        $flags['showCount'] = true;
+                        break;
+                    case 'tagns':
+                        $flags['tagns'] = cleanID((string)$value);
+                        break;
                 }
             }
         }
 
-        if (!is_numeric($num)) $num = 50;
-        if(!is_null($ns)) $namespaces = explode('|', $ns);
-        else $namespaces = null;
-
-        return array($type, $num, $namespaces, $flags);
+        return [$type, $num, explode('|', $ns), $flags];
     }
 
-    function render($format, Doku_Renderer $renderer, $data) {
-        global $conf;
+    /** @inheritdoc */
+    public function render($format, Doku_Renderer $renderer, $data)
+    {
+        if ($format !== 'xhtml') return false;
 
-        list($type, $num, $namespaces, $flags) = $data;
-        if ($format == 'xhtml') {
+        [$type, $num, $namespaces, $flags] = $data;
+        $num = max(1, (int)$num); // instructions cached by former versions may contain 0
+        $namespaces = $this->cleanNamespaces((array)$namespaces);
 
-            if ($type == 'tag') { // we need the tag helper plugin
-                /** @var helper_plugin_tag $tag */
-                if (plugin_isdisabled('tag') || (!$tag = plugin_load('helper', 'tag'))) {
-                    msg('The Tag Plugin must be installed to display tag clouds.', -1);
+        // the cloud depends on the permissions of the user and on the current index
+        $renderer->nocache();
+
+        $min = 0;
+        $max = 0;
+        switch ($type) {
+            case 'tag':
+                /** @var helper_plugin_tag|null $tag */
+                $tag = plugin_load('helper', 'tag');
+                if (!$tag) {
+                    msg($this->getLang('e_tag'), -1);
                     return false;
                 }
-                $cloud = $this->_getTagCloud($num, $min, $max, $namespaces, $tag);
-            } elseif($type == 'search') {
-                /** @var helper_plugin_searchstats $helper */
-                $helper = plugin_load('helper', 'searchstats');
-                if($helper) {
-                    $cloud = $helper->getSearchWordArray($num);
-                    $this->_filterCloud($cloud, 'search_blacklist');
-                    // calculate min/max values
-                    $min = PHP_INT_MAX;
-                    $max = 0;
-                    foreach ($cloud as $size) {
-                        $min = min($size, $min);
-                        $max = max($size, $max);
-                    }
-                } else {
-                    msg('You have to install the searchstats plugin to use this feature.', -1);
+                $cloud = $this->getTagCloud($tag, $num, $min, $max, $namespaces, $flags['tagns'] ?? '');
+                break;
+            case 'search':
+                /** @var helper_plugin_searchstats|null $searchstats */
+                $searchstats = plugin_load('helper', 'searchstats');
+                if (!$searchstats) {
+                    msg($this->getLang('e_searchstats'), -1);
                     return false;
                 }
+                $cloud = $this->getSearchCloud($searchstats, $num, $min, $max);
+                $namespaces = []; // search words do not belong to pages
+                break;
+            default:
+                $cloud = $this->getWordCloud($num, $min, $max, $namespaces);
+        }
+        if ($cloud === []) return false;
+
+        $renderer->doc .= '<div class="cloud">' . DOKU_LF;
+        $delta = ($max - $min) / 16;
+        foreach ($cloud as $word => $size) {
+            $word = (string)$word; // numeric words become integer array keys
+            $class = $this->sizeClass($size, $min, $delta);
+
+            if ($type === 'tag') {
+                [$link, $name, $exists] = $this->tagLink($tag, $word, $namespaces);
+                $class .= $exists ? '_tag1' : '_tag2';
+                $title = $word;
             } else {
-                $cloud = $this->_getWordCloud($num, $min, $max);
-            }
-            if (!is_array($cloud) || empty($cloud)) return false;
-            $delta = ($max-$min)/16;
-
-            // prevent caching to ensure the included pages are always fresh
-            $renderer->nocache();
-
-            // and render the cloud
-            $renderer->doc .= '<div class="cloud">'.DOKU_LF;
-            foreach ($cloud as $word => $size) {
-                if ($size < $min+round($delta)) $class = 'cloud1';
-                elseif ($size < $min+round(2*$delta)) $class = 'cloud2';
-                elseif ($size < $min+round(4*$delta)) $class = 'cloud3';
-                elseif ($size < $min+round(8*$delta)) $class = 'cloud4';
-                else $class = 'cloud5';
-
+                $link = $this->searchLink($word, $namespaces);
                 $name = $word;
-                if ($type == 'tag' && isset($tag)) {
-                    if (class_exists('dokuwiki\File\PageResolver')) {
-                        // Compatibility with tag plugin < 2022-09-30
-                        $ns = method_exists($tag, 'getNamespace') ? $tag->getNamespace() : $tag->namespace;
-                        $resolver = new PageResolver($ns . ':');
-                        $page = $resolver->resolveId($word);
-                        $exists = page_exists($page);
-                    } else {
-                        // Compatibility with Hogfather and older
-                        $page = $word;
-                        resolve_pageid($tag->namespace, $page, $exists);
-                    }
-                    if($exists) {
-                        $link = wl($page);
-                        if($conf['useheading']) {
-                            $name = p_get_first_heading($page, false);
-                            if (empty($name)) {
-                                $name = $word;
-                            }
-                        }
-                        $class .= '_tag1';
-                    } else {
-                        $link = wl($word, array('do'=>'showtag', 'tag'=>$word));
-                        $class .= '_tag2';
-                    }
-                    $title = $word;
-                } else {
-                    if($conf['userewrite'] == 2) {
-                        $link = wl($word, array('do'=>'search', 'id'=>$word));
-                    } else {
-                        $link = wl($word, 'do=search');
-                    }
-                    $title = $size;
-                }
-
-                if ($flags['showCount']) {
-                    $name .= '('.$size.')';
-                }
-                $renderer->doc .= DOKU_TAB . '<a href="' . $link . '" class="' . $class .'"'
-                               .' title="' . $title . '">' . hsc($name) . '</a>' . DOKU_LF;
+                $title = $size;
             }
-            $renderer->doc .= '</div>' . DOKU_LF;
-            return true;
+
+            if (!empty($flags['showCount'])) {
+                $name .= '(' . $size . ')';
+            }
+            $renderer->doc .= DOKU_TAB . '<a href="' . $link . '" class="' . $class . '"'
+                . ' title="' . hsc((string)$title) . '">' . hsc($name) . '</a>' . DOKU_LF;
         }
-        return false;
+        $renderer->doc .= '</div>' . DOKU_LF;
+        return true;
     }
 
     /**
-     * Helper function for loading and returning the array with stopwords.
+     * CSS class for the font size of an entry
      *
-     * Stopwords files are loaded from two locations:
-     * - inc/lang/"actual language"/stopwords.txt
-     * - conf/stopwords.txt
+     * @param int $size count of the entry
+     * @param int $min lowest count in the cloud
+     * @param float $delta 1/16 of the range of the counts
+     * @return string
+     */
+    protected function sizeClass($size, $min, $delta)
+    {
+        if ($size < $min + round($delta)) return 'cloud1';
+        if ($size < $min + round(2 * $delta)) return 'cloud2';
+        if ($size < $min + round(4 * $delta)) return 'cloud3';
+        if ($size < $min + round(8 * $delta)) return 'cloud4';
+        return 'cloud5';
+    }
+
+    /**
+     * Clean the namespaces given in the syntax
      *
-     * If both files exists, then both files are used - the content is merged.
+     * Leading and trailing colons are removed, '.' stands for the root namespace.
+     *
+     * @param string[] $namespaces
+     * @return string[] unique namespaces, empty for all namespaces
      */
-    protected function _getStopwords() {
-        global $conf;
-        // load stopwords
-        $swfile   = DOKU_INC.'inc/lang/'.$conf['lang'].'/stopwords.txt';
-        if (@file_exists($swfile)) $stopwords = file($swfile, FILE_IGNORE_NEW_LINES);
-        else $stopwords = array();
-
-        // load extra local stopwords
-        $swfile = DOKU_CONF.'stopwords.txt';
-        if (@file_exists($swfile)) $stopwords = array_merge($stopwords, file($swfile, FILE_IGNORE_NEW_LINES));
-
-        if (count($stopwords) == 0) {
-            return null;
+    protected function cleanNamespaces(array $namespaces)
+    {
+        $clean = [];
+        foreach ($namespaces as $ns) {
+            $ns = trim((string)$ns);
+            $ns = $ns === '.' ? '.' : cleanID(trim($ns, ':'));
+            if ($ns !== '') $clean[$ns] = $ns;
         }
-
-        return $stopwords;
+        return array_values($clean);
     }
 
     /**
-     * Applies filters on the cloud:
-     * - removes all short words, see config option 'minimum_word_length'
-     * - removes all words in configured blacklist $balcklistName from $cloud array
+     * Link of a word to the search, limited to the namespace of the cloud
+     *
+     * Several namespaces or the root namespace can not be expressed in a search query,
+     * then the whole wiki is searched.
+     *
+     * @param string $word
+     * @param string[] $namespaces
+     * @return string escaped URL
      */
-    function _filterCloud(&$cloud, $balcklistName) {
-        // Remove to short words
-        $min = $this->getConf('minimum_word_length');
-        foreach ($cloud as $key => $count) {
-            if (iconv_strlen($key) < $min)
-                unset($cloud[$key]);
+    protected function searchLink($word, array $namespaces)
+    {
+        $query = $word;
+        if (count($namespaces) === 1 && $namespaces[0] !== '.') {
+            $query .= ' @' . $namespaces[0];
         }
-
-        // Remove stopwords
-        if ($this->stopwords != null)
-        {
-            foreach ($this->stopwords as $word) {
-                if (isset($cloud[$word]))
-                    unset($cloud[$word]);
-            }
-        }
-
-        // Remove word which are on the blacklist
-        $blacklist = $this->getConf($balcklistName);
-        if(!empty($blacklist)) {
-            $blacklist = explode(',', $blacklist);
-            $blacklist = str_replace(' ', '', $blacklist);	// remove spaces
-
-            foreach ($blacklist as $word) {
-                if (isset($cloud[$word]))
-                    unset($cloud[$word]);
-            }
-        }
+        return wl('', ['do' => 'search', 'q' => $query]);
     }
 
     /**
-     * Returns the sorted word cloud array
+     * Link and name of a tag
+     *
+     * Like the tag plugin: links to the tag page if it exists, else to the list of tagged pages.
+     *
+     * @param helper_plugin_tag $tag
+     * @param string $word the tag
+     * @param string[] $namespaces namespaces of the cloud
+     * @return array [escaped URL, name, whether the tag page exists]
      */
-    function _getWordCloud($num, &$min, &$max) {
+    protected function tagLink($tag, $word, array $namespaces)
+    {
         global $conf;
 
-        $cloud = array();
+        $resolver = new PageResolver($tag->getNamespace() . ':something');
+        $id = $resolver->resolveId($word);
+        $exists = page_exists($id);
 
-        if (@file_exists($conf['indexdir'].'/page.idx')) { // new word-length based index
-            require_once(DOKU_INC.'inc/indexer.php');
+        $name = $this->getConf('tag_title') ? str_replace('_', ' ', noNS($word)) : $word;
 
-            $lengths = idx_indexLengths(0);
-            foreach ($lengths as $len) {
-                $idx      = idx_getIndex('i', $len);
-                $word_idx = idx_getIndex('w', $len);
-
-                $this->_addWordsToCloud($cloud, $idx, $word_idx);
+        if ($exists) {
+            $link = wl($id);
+            if ($conf['useheading']) {
+                $heading = p_get_first_heading($id, false);
+                if (!blank($heading)) $name = $heading;
             }
-
-        } else {                                          // old index
-            $idx      = file($conf['cachedir'].'/index.idx');
-            $word_idx = file($conf['cachedir'].'/word.idx');
-
-            $this->_addWordsToCloud($cloud, $idx, $word_idx);
+        } else {
+            $params = ['do' => 'showtag', 'tag' => $word];
+            // the list of tagged pages supports one namespace
+            if (count($namespaces) === 1) $params['ns'] = $namespaces[0];
+            $link = wl($id, $params);
         }
-
-        $this->_filterCloud($cloud, 'word_blacklist');
-
-        return $this->_sortCloud($cloud, $num, $min, $max);
+        return [$link, $name, $exists];
     }
 
     /**
-     * Adds all words in given index as $word => $freq to $cloud array
+     * Returns the stopwords as keys of an array
+     *
+     * Stopwords are loaded from inc/lang/<language>/stopwords.txt and conf/stopwords.txt.
+     *
+     * @return array<string, true>
      */
-    function _addWordsToCloud(&$cloud, $idx, $word_idx) {
-        $wcount = count($word_idx);
+    protected function getStopwords()
+    {
+        if ($this->stopwords === null) {
+            $stopwords = Tokenizer::getStopwords();
 
-        // collect the frequency of the words
-        for ($i = 0; $i < $wcount; $i++) {
-            $key = trim($word_idx[$i]);
-            $value = explode(':', $idx[$i]);
-            if (!trim($value[0])) continue;
-            $cloud[$key] = count($value);
+            $file = DOKU_CONF . 'stopwords.txt';
+            if (file_exists($file)) {
+                $stopwords = array_merge($stopwords, file($file, FILE_IGNORE_NEW_LINES));
+            }
+            $this->stopwords = $this->wordSet($stopwords);
         }
+        return $this->stopwords;
     }
 
     /**
-     * Returns the sorted tag cloud array
+     * Convert a word list to a set with the lower case words as keys
+     *
+     * @param string[] $words
+     * @return array<string, true>
      */
-    function _getTagCloud($num, &$min, &$max, $namespaces, helper_plugin_tag $tag) {
+    protected function wordSet(array $words)
+    {
+        $set = [];
+        foreach ($words as $word) {
+            $word = PhpString::strtolower(trim($word));
+            if ($word !== '') $set[$word] = true;
+        }
+        return $set;
+    }
+
+    /**
+     * Applies the filters to the cloud
+     *
+     * - removes words shorter than the setting 'minimum_word_length'
+     * - removes stopwords if enabled for this cloud type in the setting 'stopwords'
+     * - removes words of the blacklist setting $blacklistName
+     *
+     * @param array<string, int> $cloud word => count
+     * @param string $type word, tag or search
+     * @param string $blacklistName name of the blacklist setting
+     * @return array<string, int>
+     */
+    protected function filterCloud(array $cloud, $type, $blacklistName)
+    {
+        $minLength = (int)$this->getConf('minimum_word_length');
+        $remove = $this->wordSet(explode(',', (string)$this->getConf($blacklistName)));
+        if (in_array($type, explode(',', (string)$this->getConf('stopwords')), true)) {
+            $remove += $this->getStopwords();
+        }
+
+        foreach (array_keys($cloud) as $word) {
+            $word = (string)$word;
+            if (isset($remove[PhpString::strtolower($word)]) || PhpString::strlen($word) < $minLength) {
+                unset($cloud[$word]);
+            }
+        }
+        return $cloud;
+    }
+
+    /**
+     * Returns the word cloud: the words of the fulltext index and the number of pages they appear on
+     *
+     * Only pages the user can read, which are not hidden and which are in the given namespaces are counted.
+     *
+     * @param int $num number of words in the cloud
+     * @param int $min returns the lowest count in the cloud
+     * @param int $max returns the highest count in the cloud
+     * @param string[] $namespaces only count pages in these namespaces and below, '.' = root namespace only
+     * @return array<string, int> word => number of pages, sorted by word
+     */
+    protected function getWordCloud($num, &$min, &$max, array $namespaces)
+    {
+        $collection = new PageFulltextCollection();
+        $pageIndex = new MemoryIndex('page');
+        $visible = []; // page RID => bool, every page is checked only once
+        $cloud = [];
+
+        $maxGroup = $collection->getTokenIndexMaximum();
+        for ($group = 1; $group <= $maxGroup; $group++) {
+            $frequencyIndex = $collection->getFrequencyIndex($group);
+            if (!$frequencyIndex->exists()) continue;
+
+            $counts = []; // word RID => number of visible pages
+            foreach ($frequencyIndex as $rid => $line) {
+                if ($line === '') continue;
+                $count = 0;
+                // a line lists the pages of the word as "pageRID*frequency" tuples
+                foreach (explode(':', $line) as $tuple) {
+                    if ($tuple === '') continue;
+                    $pid = (int)$tuple; // stops at the '*'
+                    if (!isset($visible[$pid])) {
+                        $visible[$pid] = $this->isVisiblePage($pageIndex->retrieveRow($pid), $namespaces);
+                    }
+                    if ($visible[$pid]) $count++;
+                }
+                if ($count > 0) $counts[$rid] = $count;
+            }
+            if ($counts === []) continue;
+
+            $words = $collection->getTokenIndex($group)->retrieveRows(array_keys($counts));
+            foreach ($counts as $rid => $count) {
+                $word = $words[$rid] ?? '';
+                if ($word !== '') $cloud[$word] = $count;
+            }
+        }
+
+        $cloud = $this->filterCloud($cloud, 'word', 'word_blacklist');
+        return $this->sortCloud($cloud, $num, $min, $max);
+    }
+
+    /**
+     * Whether a page is counted in the word cloud
+     *
+     * @param string $id page id, empty for removed pages
+     * @param string[] $namespaces
+     * @return bool
+     */
+    protected function isVisiblePage($id, array $namespaces)
+    {
+        if ($id === '') return false;
+
+        if ($namespaces !== []) {
+            $inNamespace = false;
+            foreach ($namespaces as $ns) {
+                if ($ns === '.' ? !str_contains($id, ':') : str_starts_with($id, $ns . ':')) {
+                    $inNamespace = true;
+                    break;
+                }
+            }
+            if (!$inNamespace) return false;
+        }
+
+        return !isHiddenPage($id) && auth_quickaclcheck($id) >= AUTH_READ;
+    }
+
+    /**
+     * Returns the tag cloud
+     *
+     * @param helper_plugin_tag $tag
+     * @param int $num number of tags in the cloud
+     * @param int $min returns the lowest count in the cloud
+     * @param int $max returns the highest count in the cloud
+     * @param string[] $namespaces only count pages in these namespaces
+     * @param string $tagns only tags in this tag namespace, e.g. 'de' for 'de:unix'
+     * @return array<string, int> tag => number of pages, sorted by tag
+     */
+    protected function getTagCloud($tag, $num, &$min, &$max, array $namespaces, $tagns)
+    {
         $cloud = $tag->tagOccurrences([], $namespaces, true, $this->getConf('list_tags_of_subns'));
-
-        $this->_filterCloud($cloud, 'tag_blacklist');
-
-        return $this->_sortCloud($cloud, $num, $min, $max);
+        if ($tagns !== '') {
+            $cloud = array_filter(
+                $cloud,
+                static fn($word) => str_starts_with((string)$word, $tagns . ':'),
+                ARRAY_FILTER_USE_KEY
+            );
+        }
+        $cloud = $this->filterCloud($cloud, 'tag', 'tag_blacklist');
+        return $this->sortCloud($cloud, $num, $min, $max);
     }
 
     /**
-     * Sorts and slices the cloud
+     * Returns the cloud of the most searched words
+     *
+     * @param helper_plugin_searchstats $searchstats
+     * @param int $num number of words in the cloud
+     * @param int $min returns the lowest count in the cloud
+     * @param int $max returns the highest count in the cloud
+     * @return array<string, int> word => count, most searched first (as before)
      */
-    function _sortCloud($cloud, $num, &$min, &$max) {
-        if(empty($cloud)) return $cloud;
+    protected function getSearchCloud($searchstats, $num, &$min, &$max)
+    {
+        // filter all words first, so the cloud still shows $num words
+        $cloud = $this->filterCloud((array)$searchstats->getSearchWordArray(), 'search', 'search_blacklist');
+        if ($cloud === []) return [];
 
-        // sort by frequency, then alphabetically
-        arsort($cloud);
-        $cloud = array_chunk($cloud, $num, true);
-        $max = current($cloud[0]);
-        $min = end($cloud[0]);
-        ksort($cloud[0]);
+        arsort($cloud, SORT_NUMERIC);
+        $cloud = array_slice($cloud, 0, $num, true);
+        $max = reset($cloud);
+        $min = end($cloud);
+        return $cloud;
+    }
 
-        return $cloud[0];
+    /**
+     * Keeps the $num most frequent entries, sorted alphabetically
+     *
+     * @param array<string, int> $cloud word => count
+     * @param int $num number of entries
+     * @param int $min returns the lowest count in the cloud
+     * @param int $max returns the highest count in the cloud
+     * @return array<string, int>
+     */
+    protected function sortCloud(array $cloud, $num, &$min, &$max)
+    {
+        if ($cloud === []) return [];
+
+        arsort($cloud, SORT_NUMERIC);
+        $cloud = array_slice($cloud, 0, $num, true);
+        $max = reset($cloud);
+        $min = end($cloud);
+        Sort::ksort($cloud);
+
+        return $cloud;
     }
 }
-// vim:ts=4:sw=4:et:

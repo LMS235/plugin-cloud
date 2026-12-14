@@ -1,8 +1,7 @@
-# General Plugin Info do not edit
 base   cloud
-author Michael Hamann, Michael Klier, Gina Haeussge
-email  michael@content-space.de
-date   2023-02-11
+author Michael Hamann, Michael Klier, Gina Haeussge (fork by Florian Lamml)
+email  info@florian-lamml.de
+date   2026-12-14
 name   Cloud Plugin
-desc   Displays the most used words in a word cloud.
-url    http://www.dokuwiki.org/plugin:cloud
+desc   Displays the most used words, tags or search words in a word cloud.
+url    https://github.com/LMS235/plugin-cloud
