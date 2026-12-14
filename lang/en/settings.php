@@ -8,9 +8,14 @@
  
 // for the configuration manager
 $lang['minimum_word_length']      = 'Minimum word-length for words in the cloud';
-$lang['search_blacklist']         = 'Search words, which shouldn\'t be displayed on pages (Comma seperated)';
-$lang['word_blacklist']           = 'Words, which shouldn\'t be displayed on pages (Comma seperated)';
-$lang['tag_blacklist']            = 'Tags, which shouldn\'t be displayed on pages (Comma seperated)';
+$lang['search_blacklist']         = 'Search words, which shouldn\'t be displayed on pages (comma separated)';
+$lang['word_blacklist']           = 'Words, which shouldn\'t be displayed on pages (comma separated)';
+$lang['tag_blacklist']            = 'Tags, which shouldn\'t be displayed on pages (comma separated)';
 $lang['list_tags_of_subns']       = 'List also tags in subnamespaces of a specified namespace';
+$lang['stopwords']                = 'Hide the stopwords (inc/lang/&lt;language&gt;/stopwords.txt, conf/stopwords.txt) in these clouds';
+$lang['stopwords_word']           = 'word cloud';
+$lang['stopwords_tag']            = 'tag cloud';
+$lang['stopwords_search']         = 'search cloud';
+$lang['tag_title']                = 'Show tags like the tag plugin: spaces instead of underscores, without tag namespace (e.g. "my_tag" as "my tag", "cat:tag" as "tag")';
 
 //Setup VIM: ex: et ts=2 :
