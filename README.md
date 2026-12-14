@@ -60,15 +60,26 @@ fork.
 | `list_tags_of_subns`  | off               | tag cloud with namespaces: count also pages in their subnamespaces      |
 | `stopwords`           | `word,tag,search` | clouds that hide the stopwords                                          |
 | `tag_title`           | off               | show tags like the tag plugin: `my_tag` as `my tag`, `cat:tag` as `tag` |
+| `color_word`          | empty             | base color of word and search clouds, e.g. `#003f9e`                    |
+| `color_tag_page`      | empty             | base color of tags with a tag page, e.g. `#009e08`                      |
+| `color_tag_list`      | empty             | base color of tags without a tag page, e.g. `#9e0028`                   |
 
 - Stopwords: `inc/lang/<language>/stopwords.txt` and `conf/stopwords.txt`, one word per line.
   Stopwords are not indexed by DokuWiki, `conf/stopwords.txt` also affects the fulltext index.
 - With `tag_title` the full tag is still shown as tooltip. If `useheading` is on and a tag page
   exists, its first heading is shown, as before.
+- Colors: `#rgb` or `#rrggbb`, other values are not accepted. The largest entries get the base
+  color, smaller ones are lighter and less saturated, like in `style.less`. Empty: the colors of
+  `style.less` or `conf/userstyle.less` are used, see [Styling](#styling).
 
 ## Styling
 
-The style is defined in `style.less`. Override the variables in `conf/userstyle.less`:
+The colors can be set in the configuration manager (`color_word`, `color_tag_page`,
+`color_tag_list`), they are set as `style` attribute of the links and take precedence over the
+style sheets.
+
+The style is defined in `style.less`. Override the variables in `conf/userstyle.less`, e.g. to
+change the size or the colors of all clouds without the configuration manager:
 
 ```css
 /* size factor */
@@ -147,6 +158,8 @@ Further changes:
 - Requires DokuWiki 2026-07-14 "Mort" or newer
 - Flags ignore case (`[showcount]`, as documented on dokuwiki.org)
 - Messages are translatable (en, de)
+- Settings `color_word`, `color_tag_page`, `color_tag_list`: colors of the clouds in the
+  configuration manager
 - All values written to the HTML are escaped (hardening)
 - Code style according to the DokuWiki coding standard (PSR-12), automated tests
 

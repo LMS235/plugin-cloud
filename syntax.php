@@ -20,6 +20,13 @@ class syntax_plugin_cloud extends SyntaxPlugin
     /** @var int number of entries when no (valid) number is given */
     protected const DEFAULT_NUM = 50;
 
+    /** @var array<string, string> class suffix of the links => setting with their base color */
+    protected const COLOR_SETTINGS = [
+        '' => 'color_word',
+        '_tag1' => 'color_tag_page',
+        '_tag2' => 'color_tag_list',
+    ];
+
     /** @var array<string, true>|null lower case stopwords as keys, loaded on first use */
     protected $stopwords;
 
@@ -126,18 +133,20 @@ class syntax_plugin_cloud extends SyntaxPlugin
         }
         if ($cloud === []) return false;
 
+        $colors = $this->getColors();
         $renderer->doc .= '<div class="cloud">' . DOKU_LF;
         $delta = ($max - $min) / 16;
         foreach ($cloud as $word => $size) {
             $word = (string)$word; // numeric words become integer array keys
-            $class = $this->sizeClass($size, $min, $delta);
+            $level = $this->sizeLevel($size, $min, $delta);
 
             if ($type === 'tag') {
                 [$link, $name, $exists] = $this->tagLink($tag, $word, $namespaces);
-                $class .= $exists ? '_tag1' : '_tag2';
+                $suffix = $exists ? '_tag1' : '_tag2';
                 $title = $word;
             } else {
                 $link = $this->searchLink($word, $namespaces);
+                $suffix = '';
                 $name = $word;
                 $title = $size;
             }
@@ -145,28 +154,122 @@ class syntax_plugin_cloud extends SyntaxPlugin
             if (!empty($flags['showCount'])) {
                 $name .= '(' . $size . ')';
             }
-            $renderer->doc .= DOKU_TAB . '<a href="' . $link . '" class="' . $class . '"'
-                . ' title="' . hsc((string)$title) . '">' . hsc($name) . '</a>' . DOKU_LF;
+            // the color is built from a validated setting, see getColors()
+            $style = isset($colors[$suffix]) ? ' style="color: ' . $colors[$suffix][$level] . '"' : '';
+            $renderer->doc .= DOKU_TAB . '<a href="' . $link . '" class="cloud' . $level . $suffix . '"'
+                . $style . ' title="' . hsc((string)$title) . '">' . hsc($name) . '</a>' . DOKU_LF;
         }
         $renderer->doc .= '</div>' . DOKU_LF;
         return true;
     }
 
     /**
-     * CSS class for the font size of an entry
+     * Size level of an entry, 1 (smallest) to 5 (largest), used in the CSS class cloud<level>
      *
      * @param int $size count of the entry
      * @param int $min lowest count in the cloud
      * @param float $delta 1/16 of the range of the counts
-     * @return string
+     * @return int
      */
-    protected function sizeClass($size, $min, $delta)
+    protected function sizeLevel($size, $min, $delta)
     {
-        if ($size < $min + round($delta)) return 'cloud1';
-        if ($size < $min + round(2 * $delta)) return 'cloud2';
-        if ($size < $min + round(4 * $delta)) return 'cloud3';
-        if ($size < $min + round(8 * $delta)) return 'cloud4';
-        return 'cloud5';
+        if ($size < $min + round($delta)) return 1;
+        if ($size < $min + round(2 * $delta)) return 2;
+        if ($size < $min + round(4 * $delta)) return 3;
+        if ($size < $min + round(8 * $delta)) return 4;
+        return 5;
+    }
+
+    /**
+     * Link colors of the configured base colors
+     *
+     * Like style.less, every smaller level is 10% lighter and 15% less saturated.
+     * Empty or invalid settings are skipped, the colors of style.less (or conf/userstyle.less)
+     * are used for them.
+     *
+     * @return array<string, array<int, string>> class suffix => [level => '#rrggbb']
+     */
+    protected function getColors()
+    {
+        $colors = [];
+        foreach (self::COLOR_SETTINGS as $suffix => $setting) {
+            $base = trim((string)$this->getConf($setting));
+            if (!preg_match('/^#(?:[0-9a-f]{3}){1,2}\z/i', $base)) continue;
+            for ($level = 1; $level <= 5; $level++) {
+                $steps = 5 - $level;
+                $colors[$suffix][$level] = $this->shadeColor($base, $steps * 0.10, $steps * 0.15);
+            }
+        }
+        return $colors;
+    }
+
+    /**
+     * Lightens and desaturates a color like the LESS functions lighten() and desaturate()
+     *
+     * @param string $hex color #rgb or #rrggbb
+     * @param float $lighten added to the lightness (0 to 1)
+     * @param float $desaturate subtracted from the saturation (0 to 1)
+     * @return string color #rrggbb
+     */
+    protected function shadeColor($hex, $lighten, $desaturate)
+    {
+        $hex = ltrim($hex, '#');
+        if (strlen($hex) === 3) {
+            $hex = $hex[0] . $hex[0] . $hex[1] . $hex[1] . $hex[2] . $hex[2];
+        }
+        [$r, $g, $b] = array_map(static fn($c) => hexdec($c) / 255, str_split($hex, 2));
+
+        // RGB to HSL
+        $max = max($r, $g, $b);
+        $min = min($r, $g, $b);
+        $l = ($max + $min) / 2;
+        $h = 0;
+        $s = 0;
+        if ($max != $min) {
+            $d = $max - $min;
+            $s = $l < 0.5 ? $d / ($max + $min) : $d / (2 - $max - $min);
+            if ($max == $r) {
+                $h = ($g - $b) / $d + ($g < $b ? 6 : 0);
+            } elseif ($max == $g) {
+                $h = ($b - $r) / $d + 2;
+            } else {
+                $h = ($r - $g) / $d + 4;
+            }
+            $h /= 6;
+        }
+
+        $l = min(1, max(0, $l + $lighten));
+        $s = min(1, max(0, $s - $desaturate));
+
+        // HSL to RGB
+        if ($s == 0) {
+            $rgb = [$l, $l, $l];
+        } else {
+            $q = $l < 0.5 ? $l * (1 + $s) : $l + $s - $l * $s;
+            $p = 2 * $l - $q;
+            $rgb = [
+                $this->hueToRgb($p, $q, $h + 1 / 3),
+                $this->hueToRgb($p, $q, $h),
+                $this->hueToRgb($p, $q, $h - 1 / 3),
+            ];
+        }
+        return vsprintf('#%02x%02x%02x', array_map(static fn($c) => (int)round($c * 255), $rgb));
+    }
+
+    /**
+     * @param float $p
+     * @param float $q
+     * @param float $t hue, shifted for the color channel
+     * @return float color channel (0 to 1)
+     */
+    protected function hueToRgb($p, $q, $t)
+    {
+        if ($t < 0) $t += 1;
+        if ($t > 1) $t -= 1;
+        if ($t < 1 / 6) return $p + ($q - $p) * 6 * $t;
+        if ($t < 1 / 2) return $q;
+        if ($t < 2 / 3) return $p + ($q - $p) * (2 / 3 - $t) * 6;
+        return $p;
     }
 
     /**
