@@ -253,7 +253,9 @@ class syntax_plugin_cloud extends SyntaxPlugin
                 $this->hueToRgb($p, $q, $h - 1 / 3),
             ];
         }
-        return vsprintf('#%02x%02x%02x', array_map(static fn($c) => (int)round($c * 255), $rgb));
+        // round to 6 decimals first: x.5 computed as x.4999999999 is rounded up on every PHP version
+        // (PHP 8.4 changed round()), like the LESS compiler does
+        return vsprintf('#%02x%02x%02x', array_map(static fn($c) => (int)round(round($c * 255, 6)), $rgb));
     }
 
     /**

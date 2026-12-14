@@ -79,7 +79,6 @@ class ColorTest extends DokuWikiTest
 
         $plugin = plugin_load('syntax', 'cloud');
         $method = new \ReflectionMethod($plugin, 'getColors');
-        $method->setAccessible(true);
         $colors = [];
         foreach ($method->invoke($plugin) as $suffix => $levels) {
             foreach ($levels as $level => $color) {
