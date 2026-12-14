@@ -2,6 +2,7 @@
 
 use dokuwiki\Extension\SyntaxPlugin;
 use dokuwiki\File\PageResolver;
+use dokuwiki\Parsing\Handler;
 use dokuwiki\Search\Collection\PageFulltextCollection;
 use dokuwiki\Search\Index\MemoryIndex;
 use dokuwiki\Search\Tokenizer;
@@ -51,7 +52,7 @@ class syntax_plugin_cloud extends SyntaxPlugin
      *
      * @inheritdoc
      */
-    public function handle($match, $state, $pos, Doku_Handler $handler)
+    public function handle($match, $state, $pos, Handler $handler)
     {
         $match = substr($match, 2, -2); // strip markup
 
@@ -71,7 +72,7 @@ class syntax_plugin_cloud extends SyntaxPlugin
         $flags = ['showCount' => false];
         if (preg_match('/\[(.*)]/', $options, $matches)) {
             foreach (explode(',', $matches[1]) as $flag) {
-                [$key, $value] = array_pad(array_map('trim', explode('=', $flag, 2)), 2, null);
+                [$key, $value] = array_pad(array_map(trim(...), explode('=', $flag, 2)), 2, null);
                 switch (strtolower($key)) {
                     case 'showcount':
                         $flags['showCount'] = true;
