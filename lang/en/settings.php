@@ -17,5 +17,8 @@ $lang['stopwords_word']           = 'word cloud';
 $lang['stopwords_tag']            = 'tag cloud';
 $lang['stopwords_search']         = 'search cloud';
 $lang['tag_title']                = 'Show tags like the tag plugin: spaces instead of underscores, without tag namespace (e.g. "my_tag" as "my tag", "cat:tag" as "tag")';
+$lang['color_word']               = 'Base color of word and search clouds, e.g. #003f9e. Smaller words are shown lighter. Empty: color of the style (style.less, conf/userstyle.less)';
+$lang['color_tag_page']           = 'Base color of tags with a tag page, e.g. #009e08. Empty: color of the style';
+$lang['color_tag_list']           = 'Base color of tags without a tag page (link to the list of tagged pages), e.g. #9e0028. Empty: color of the style';
 
 //Setup VIM: ex: et ts=2 :
